@@ -1865,7 +1865,8 @@ function EquiposTournamentApp({ tournament, onBack }) {
 
   // Update team encounter
   const updateTeamMatch = (ri, encounterId, subIdx, field, val) => {
-    const nr = teamRounds.map((round, rIdx) => {
+    // 1. Apply the change
+    let nr = teamRounds.map((round, rIdx) => {
       if (rIdx !== ri) return round;
       return round.map(enc => {
         if (enc.id !== encounterId) return enc;
@@ -1879,46 +1880,64 @@ function EquiposTournamentApp({ tournament, onBack }) {
       });
     });
 
-    // Auto-advance winner to next round
-    const nr2 = nr.map((round, ri) => {
-      const updated = [...round];
-      updated.forEach((enc, ei) => {
-        const res = teamEncounterResult(enc);
-        if (res.winner === null || !nr[ri + 1]) return;
-        const winTeamIdx = res.winner === 0 ? enc.team1Idx : enc.team2Idx;
-        const winTeam = teams[winTeamIdx];
-        if (!winTeam || ri + 1 >= nr.length) return;
-        const nextEnc = nr[ri + 1][Math.floor(ei / 2)];
-        if (!nextEnc) return;
-        // Update next round sub-match players
-        if (ei % 2 === 0) {
-          nr[ri + 1][Math.floor(ei / 2)] = {
-            ...nextEnc, team1Idx: winTeamIdx,
-            subMatches: (nextEnc.subMatches || []).map((sm, ci) => ({
-              ...sm, p1: winTeam.members[ci] || "TBD"
-            }))
-          };
-        } else {
-          nr[ri + 1][Math.floor(ei / 2)] = {
-            ...nextEnc, team2Idx: winTeamIdx,
-            subMatches: (nextEnc.subMatches || []).map((sm, ci) => ({
-              ...sm, p2: winTeam.members[ci] || "TBD"
-            }))
-          };
-        }
-      });
-      return round;
+    // 2. Check if all encounters in this round are decided
+    const currentRound = nr[ri];
+    const allDecided = currentRound.every(enc => {
+      if (enc.byeWinner !== undefined && enc.byeWinner !== null) return true;
+      const res = teamEncounterResult(enc);
+      return res.winner !== null;
     });
 
-    setTeamRounds(nr2);
-    persist({ categories, teams, teamRounds: nr2, numTeams, koSeeds });
+    // 3. If all decided and no next round yet → create it
+    if (allDecided && nr.length === ri + 1) {
+      const winners = currentRound.map(enc => {
+        if (enc.byeWinner !== undefined && enc.byeWinner !== null) return enc.team1Idx;
+        const res = teamEncounterResult(enc);
+        return res.winner === 0 ? enc.team1Idx : enc.team2Idx;
+      });
+
+      // Only create next round if more than 1 winner (otherwise it's the final)
+      if (winners.length > 1) {
+        const nextRound = [];
+        for (let i = 0; i < winners.length; i += 2) {
+          const t1Idx = winners[i];
+          const t2Idx = winners[i + 1] ?? null;
+          const t1 = teams[t1Idx];
+          const t2 = t2Idx !== null ? teams[t2Idx] : null;
+          nextRound.push({
+            id: i / 2,
+            team1Idx: t1Idx,
+            team2Idx: t2Idx,
+            subMatches: (t1 && t2) ? categories.map((_, ci) => ({
+              catIdx: ci,
+              p1: t1.members[ci] || "TBD",
+              p2: t2.members[ci] || "TBD",
+              result: "", time: "", court: "",
+            })) : [],
+            manualWinner: null,
+            byeWinner: t2 ? undefined : 0,
+          });
+        }
+        nr = [...nr, nextRound];
+        // Switch to new round tab
+        setActiveTab("equipos_bracket");
+      }
+    }
+
+    setTeamRounds(nr);
+    persist({ categories, teams, teamRounds: nr, numTeams, koSeeds });
   };
 
-  // Champion
+  // Champion — last round must be a single encounter (the final)
   const lastTeamRound = teamRounds[teamRounds.length - 1];
-  const teamChampion = lastTeamRound?.length === 1
-    ? (() => { const res = teamEncounterResult(lastTeamRound[0]); return res.winner !== null ? teams[lastTeamRound[0][`team${res.winner === 0 ? 1 : 2}Idx`]] : null; })()
-    : null;
+  const teamChampion = (() => {
+    if (!lastTeamRound || lastTeamRound.length !== 1) return null;
+    const enc = lastTeamRound[0];
+    const res = teamEncounterResult(enc);
+    if (res.winner === null) return null;
+    const winTeamIdx = res.winner === 0 ? enc.team1Idx : enc.team2Idx;
+    return teams[winTeamIdx] || null;
+  })();
 
   const tabs = [
     ...categories.map((cat, i) => [`cat_${i}`, t.catShort(i + 1)]),
@@ -2067,6 +2086,51 @@ function EquiposTournamentApp({ tournament, onBack }) {
                       isAdmin={isAdmin && enc.team1Idx !== null}
                       onChange={updateTeamMatch} t={t} />
                   ))}
+                  {/* Button to manually advance to next round if auto-generation missed */}
+                  {isAdmin && ri === teamRounds.length - 1 && round.length > 1 && (() => {
+                    const allWon = round.every(enc => {
+                      if (enc.byeWinner !== undefined && enc.byeWinner !== null) return true;
+                      const res = teamEncounterResult(enc);
+                      return res.winner !== null;
+                    });
+                    if (!allWon) return null;
+                    return (
+                      <div style={{ marginTop: "8px", display: "flex", alignItems: "center", gap: "10px", background: "var(--green-glow2)", border: "1px solid rgba(126,202,60,0.2)", borderRadius: "var(--radius-sm)", padding: "10px 14px" }}>
+                        <span style={{ fontSize: "0.85rem", color: "var(--green)", flex: 1 }}>
+                          ✅ {lang === "en" ? "All matches decided — generate next round" : "Todos los partidos decididos — genera la siguiente ronda"}
+                        </span>
+                        <button className="btn btn-primary" style={{ padding: "7px 16px", fontSize: "0.85rem" }}
+                          onClick={() => {
+                            const winners = round.map(enc => {
+                              if (enc.byeWinner !== undefined && enc.byeWinner !== null) return enc.team1Idx;
+                              const res = teamEncounterResult(enc);
+                              return res.winner === 0 ? enc.team1Idx : enc.team2Idx;
+                            });
+                            const nextRound = [];
+                            for (let i = 0; i < winners.length; i += 2) {
+                              const t1Idx = winners[i];
+                              const t2Idx = winners[i + 1] ?? null;
+                              const t1 = teams[t1Idx];
+                              const t2 = t2Idx !== null ? teams[t2Idx] : null;
+                              nextRound.push({
+                                id: i / 2, team1Idx: t1Idx, team2Idx: t2Idx,
+                                subMatches: (t1 && t2) ? categories.map((_, ci) => ({
+                                  catIdx: ci, p1: t1.members[ci] || "TBD", p2: t2.members[ci] || "TBD",
+                                  result: "", time: "", court: "",
+                                })) : [],
+                                manualWinner: null,
+                                byeWinner: t2 ? undefined : 0,
+                              });
+                            }
+                            const nr = [...teamRounds, nextRound];
+                            setTeamRounds(nr);
+                            persist({ categories, teams, teamRounds: nr, numTeams, koSeeds });
+                          }}>
+                          {lang === "en" ? "Generate next round →" : "Generar siguiente ronda →"}
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
